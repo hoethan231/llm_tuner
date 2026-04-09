@@ -73,6 +73,9 @@ git log --oneline -5          # where are we
 cat results.tsv               # what has been tried
 ```
 
+For ideas and inspiration when stuck, investigate other attempts by other researchers in ```~/records/track_10min_16mb```
+to see their val_bpb and methods.
+
 ### Step 2 — Edit `train_gpt.py`
 
 Modify `train_gpt.py` locally. This is the only file you change. Ideas:
