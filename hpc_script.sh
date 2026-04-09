@@ -22,7 +22,5 @@ cd ~/parameter-golf
 export RUN_ID="pg_13shard_${SLURM_JOB_ID}"
 export DATA_PATH="./data/datasets/fineweb10B_sp1024"
 export TOKENIZER_PATH="./data/tokenizers/fineweb_1024_bpe.model"
-export VOCAB_SIZE=1024
-export VAL_LOSS_EVERY=0
 
 torchrun --standalone --nproc_per_node=1 train_gpt.py
