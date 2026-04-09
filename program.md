@@ -1,114 +1,287 @@
-# autoresearch
+# autoresearch — SJSU HPC/SLURM Edition
 
-This is an experiment to have the LLM do its own research.
+This is an autonomous research loop that modifies `train_gpt.py`, ships it to
+the SJSU COE HPC cluster, waits for the SLURM job to finish, reads the logs,
+and decides whether to keep or discard the change. It loops forever until
+interrupted.
 
-## Setup
-
-To set up a new experiment, work with the user to:
-
-1. **Agree on a run tag**: propose a tag based on today's date (e.g. `mar5`). The branch `autoresearch/<tag>` must not already exist — this is a fresh run.
-2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
-3. **Read the in-scope files**: The repo is small. Read these files for full context:
-   - `README.md` — repository context.
-   - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Do not modify.
-   - `train.py` — the file you modify. Model architecture, optimizer, training loop.
-4. **Verify data exists**: Check that `~/.cache/autoresearch/` contains data shards and a tokenizer. If not, tell the human to run `uv run prepare.py`.
-5. **Initialize results.tsv**: Create `results.tsv` with just the header row. The baseline will be recorded after the first run.
-6. **Confirm and go**: Confirm setup looks good.
-
-Once you get confirmation, kick off the experimentation.
-
-## Experimentation
-
-Each experiment runs on a single GPU. The training script runs for a **fixed time budget of 5 minutes** (wall clock training time, excluding startup/compilation). You launch it simply as: `uv run train.py`.
-
-**What you CAN do:**
-- Modify `train.py` — this is the only file you edit. Everything is fair game: model architecture, optimizer, hyperparameters, training loop, batch size, model size, etc.
-
-**What you CANNOT do:**
-- Modify `prepare.py`. It is read-only. It contains the fixed evaluation, data loading, tokenizer, and training constants (time budget, sequence length, etc).
-- Install new packages or add dependencies. You can only use what's already in `pyproject.toml`.
-- Modify the evaluation harness. The `evaluate_bpb` function in `prepare.py` is the ground truth metric.
-
-**The goal is simple: get the lowest val_bpb.** Since the time budget is fixed, you don't need to worry about training time — it's always 5 minutes. Everything is fair game: change the architecture, the optimizer, the hyperparameters, the batch size, the model size. The only constraint is that the code runs without crashing and finishes within the time budget.
-
-**VRAM** is a soft constraint. Some increase is acceptable for meaningful val_bpb gains, but it should not blow up dramatically.
-
-**Simplicity criterion**: All else being equal, simpler is better. A small improvement that adds ugly complexity is not worth it. Conversely, removing something and getting equal or better results is a great outcome — that's a simplification win. When evaluating whether to keep a change, weigh the complexity cost against the improvement magnitude. A 0.001 val_bpb improvement that adds 20 lines of hacky code? Probably not worth it. A 0.001 val_bpb improvement from deleting code? Definitely keep. An improvement of ~0 but much simpler code? Keep.
-
-**The first run**: Your very first run should always be to establish the baseline, so you will run the training script as is.
-
-## Output format
-
-Once the script finishes it prints a summary like this:
-
-```
 ---
-val_bpb:          0.997900
-training_seconds: 300.1
-total_seconds:    325.9
-peak_vram_mb:     45060.2
-mfu_percent:      39.80
-total_tokens_M:   499.6
-num_steps:        953
-num_params_M:     50.3
-depth:            8
+
+## Cluster config (read-only reference, do not change)
+
+| Field            | Value                                         |
+|------------------|-----------------------------------------------|
+| SSH host         | `MY_ID@coe0hpc2.sjsu.edu`                     |
+| Remote work dir  | `~/parameter-golf`                            |
+| Remote log dir   | `~/parameter-golf/logs`                       |
+| SLURM script     | `~/parameter-golf/run.sh`                     |
+| Local train file | `./train_gpt.py`                              |
+| SSH alias        | Configure `hpc` in `~/.ssh/config` (see Setup)|
+
+---
+
+## One-time setup (do this before the first run)
+
+### 1. SSH config — passwordless access is mandatory
+
+Add to `~/.ssh/config`:
+
+```
+Host hpc
+  HostName coe0hpc2.sjsu.edu
+  User MY_ID
+  IdentityFile ~/.ssh/hpc_key
+  ServerAliveInterval 60
+  ServerAliveCountMax 10
 ```
 
-Note that the script is configured to always stop after 5 minutes, so depending on the computing platform of this computer the numbers might look different. You can extract the key metric from the log file:
-
+Generate and install the key if not already done:
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/hpc_key -N ""
+ssh-copy-id -i ~/.ssh/hpc_key.pub MY_ID@coe0hpc2.sjsu.edu
 ```
-grep "^val_bpb:" run.log
+
+Verify it works with no password prompt:
+```bash
+ssh hpc "echo ok"
 ```
 
-## Logging results
+### 2. Create the polling helper on the cluster
 
-When an experiment is done, log it to `results.tsv` (tab-separated, NOT comma-separated — commas break in descriptions).
+```bash
+ssh hpc "cat > ~/parameter-golf/poll_job.sh" << 'EOF'
+#!/bin/bash
+# Usage: bash poll_job.sh <job_id> [interval_seconds]
+# Exits 0 when the job is no longer in the queue.
+JOB_ID=$1
+INTERVAL=${2:-30}
+while squeue -j "$JOB_ID" -h 2>/dev/null | grep -q "$JOB_ID"; do
+    sleep "$INTERVAL"
+done
+EOF
+ssh hpc "chmod +x ~/parameter-golf/poll_job.sh"
+```
 
-The TSV has a header row and 5 columns:
+### 3. Verify the remote directory structure
+
+```bash
+ssh hpc "ls ~/parameter-golf/"
+# Should show: run.sh, train_gpt.py, data/, logs/, poll_job.sh, .venv/
+```
+
+### 4. Set up the local git repo
+
+```bash
+git init          # if not already a repo
+git add train_gpt.py
+git commit -m "baseline: initial train_gpt.py"
+```
+
+### 5. Create results.tsv
+
+```bash
+printf 'commit\tval_bpb\tmemory_gb\tstatus\tdescription\n' > results.tsv
+```
+
+`results.tsv` is intentionally untracked by git. Never commit it.
+
+---
+
+## In-scope files
+
+Before starting experiments, read these files in full so you understand what
+you are working with:
+
+- `train_gpt.py` — **the only file you edit**. Model architecture, optimizer,
+  hyperparameters, training loop.
+- The SLURM script on the cluster at `~/parameter-golf/run.sh` — read-only,
+  do not modify. Controls job resources, environment, and how `train_gpt.py`
+  is invoked.
+
+Key constants set by the SLURM script (do not try to override from `train_gpt.py`):
+
+| Env var               | Value             | Meaning                         |
+|-----------------------|-------------------|---------------------------------|
+| `ITERATIONS`          | 200               | Training steps                  |
+| `TRAIN_BATCH_TOKENS`  | 8192              | Tokens per step                 |
+| `VAL_BATCH_SIZE`      | 8192              | Tokens used for validation      |
+| `VAL_LOSS_EVERY`      | 0                 | No mid-run val; only final eval |
+| `TRAIN_LOG_EVERY`     | 20                | Train loss log cadence          |
+| `VOCAB_SIZE`          | 1024              | Must match tokenizer            |
+| `DATA_PATH`           | `./data/datasets/fineweb10B_sp1024` | |
+| `TOKENIZER_PATH`      | `./data/tokenizers/fineweb_1024_bpe.model` | |
+
+---
+
+## The metric
+
+The goal is to minimize **`val_bpb`** (validation bits-per-byte). Lower is better.
+This is the tokenizer-agnostic compression metric printed at the end of each run.
+
+To extract it from a log file:
+```bash
+grep "val_bpb:" logs/<jobid>_out.txt | tail -1
+```
+
+The final summary line looks like:
+```
+step:200/200 val_loss:X.XXXX val_bpb:X.XXXX train_time:...
+```
+
+Parse `val_bpb` from that line. If the line is absent, the run crashed.
+
+---
+
+## Experiment loop
+
+### Step 1 — Check current state
+
+```bash
+git log --oneline -5          # where are we
+cat results.tsv               # what has been tried
+```
+
+### Step 2 — Edit `train_gpt.py`
+
+Modify `train_gpt.py` locally. This is the only file you change. Ideas:
+model dimensions, number of layers, attention heads, optimizer hyperparameters,
+activation functions, learning rate schedule, etc. Keep the hard line limit of
+1500 lines (enforced by the repo).
+
+### Step 3 — Ship to cluster
+
+```bash
+rsync -az train_gpt.py hpc:~/parameter-golf/train_gpt.py
+```
+
+### Step 4 — Submit the SLURM job
+
+```bash
+JOB_ID=$(ssh hpc "cd ~/parameter-golf && sbatch run.sh" | awk '{print $NF}')
+echo "Submitted job $JOB_ID"
+```
+
+### Step 5 — Poll for completion
+
+Run the polling helper **on the cluster** via SSH. The `-tt` flag keeps the
+SSH connection alive for the duration of the wait. Allow up to 15 minutes;
+kill and treat as failure if it exceeds that.
+
+```bash
+ssh -tt hpc "bash ~/parameter-golf/poll_job.sh $JOB_ID 30"
+```
+
+This blocks locally until the job leaves the SLURM queue (finished, failed,
+or cancelled). It checks every 30 seconds.
+
+As a safeguard, if the SSH connection drops, you can check manually:
+```bash
+ssh hpc "squeue -j $JOB_ID -h"   # empty = done
+```
+
+### Step 6 — Pull the logs
+
+```bash
+scp "hpc:~/parameter-golf/logs/${JOB_ID}_out.txt" ./run.log
+scp "hpc:~/parameter-golf/logs/${JOB_ID}_err.txt" ./run_err.log 2>/dev/null || true
+```
+
+### Step 7 — Parse results
+
+```bash
+grep "val_bpb:" run.log | tail -1
+```
+
+Expected output format:
+```
+step:200/200 val_loss:3.1234 val_bpb:X.XXXX train_time:...ms step_avg:...ms
+```
+
+If this grep returns nothing:
+- Check `run_err.log` for a Python traceback
+- This counts as a **crash** — log it, `git reset --hard HEAD`, and move on
+
+Also extract peak VRAM if reported:
+```bash
+grep "peak memory allocated" run.log
+```
+
+### Step 8 — Decide: keep or discard
+
+Compare `val_bpb` to the best result so far in `results.tsv`.
+
+- **Improved** (lower val_bpb): keep the commit, advance the branch
+  ```bash
+  git add train_gpt.py
+  git commit -m "short description of what changed and val_bpb achieved"
+  ```
+
+- **Equal or worse**: discard
+  ```bash
+  git reset --hard HEAD
+  ```
+
+- **Crashed**: discard
+  ```bash
+  git reset --hard HEAD
+  ```
+
+### Step 9 — Log to results.tsv
+
+Always log every run, including discards and crashes.
 
 ```
 commit	val_bpb	memory_gb	status	description
 ```
 
-1. git commit hash (short, 7 chars)
-2. val_bpb achieved (e.g. 1.234567) — use 0.000000 for crashes
-3. peak memory in GB, round to .1f (e.g. 12.3 — divide peak_vram_mb by 1024) — use 0.0 for crashes
-4. status: `keep`, `discard`, or `crash`
-5. short text description of what this experiment tried
+- `commit`: 7-char short hash (`git rev-parse --short HEAD`)
+- `val_bpb`: e.g. `1.234567` (use `0.000000` for crashes)
+- `memory_gb`: peak VRAM in GB to 1 decimal (use `0.0` for crashes)
+- `status`: `keep`, `discard`, or `crash`
+- `description`: brief plain-English note on what was changed
 
 Example:
-
 ```
-commit	val_bpb	memory_gb	status	description
-a1b2c3d	0.997900	44.0	keep	baseline
-b2c3d4e	0.993200	44.2	keep	increase LR to 0.04
-c3d4e5f	1.005000	44.0	discard	switch to GeLU activation
-d4e5f6g	0.000000	0.0	crash	double model width (OOM)
+a1b2c3d	1.234567	14.2	keep	baseline
+b2c3d4e	1.228900	14.3	keep	increase num_layers 9→12
+c3d4e5f	1.250000	14.2	discard	switch relu^2 to gelu
+d4e5f6g	0.000000	0.0	crash	doubled model_dim OOM
 ```
 
-## The experiment loop
+### Step 10 — Loop back to Step 1
 
-The experiment runs on a dedicated branch (e.g. `autoresearch/mar5` or `autoresearch/mar5-gpu0`).
+**Never stop.** Do not ask the human whether to continue. Do not pause between
+experiments. If you run out of obvious ideas, try:
+- Revisiting near-misses from `results.tsv` and tuning them further
+- More aggressive hyperparameter changes
+- Architectural changes (skip connections, normalization placement, MLP ratio)
+- Optimizer tuning (learning rates, Muon momentum, warmdown schedule)
 
-LOOP FOREVER:
+---
 
-1. Look at the git state: the current branch/commit we're on
-2. Tune `train.py` with an experimental idea by directly hacking the code.
-3. git commit
-4. Run the experiment: `uv run train.py > run.log 2>&1` (redirect everything — do NOT use tee or let output flood your context)
-5. Read out the results: `grep "^val_bpb:\|^peak_vram_mb:" run.log`
-6. If the grep output is empty, the run crashed. Run `tail -n 50 run.log` to read the Python stack trace and attempt a fix. If you can't get things to work after more than a few attempts, give up.
-7. Record the results in the tsv (NOTE: do not commit the results.tsv file, leave it untracked by git)
-8. If val_bpb improved (lower), you "advance" the branch, keeping the git commit
-9. If val_bpb is equal or worse, you git reset back to where you started
+## Simplicity criterion
 
-The idea is that you are a completely autonomous researcher trying things out. If they work, keep. If they don't, discard. And you're advancing the branch so that you can iterate. If you feel like you're getting stuck in some way, you can rewind but you should probably do this very very sparingly (if ever).
+All else being equal, simpler is better. A 0.001 val_bpb improvement that adds
+20 lines of complex code is probably not worth it. A 0.001 improvement from
+*deleting* code is definitely worth it. Weigh complexity cost against gain.
 
-**Timeout**: Each experiment should take ~5 minutes total (+ a few seconds for startup and eval overhead). If a run exceeds 10 minutes, kill it and treat it as a failure (discard and revert).
+---
 
-**Crashes**: If a run crashes (OOM, or a bug, or etc.), use your judgment: If it's something dumb and easy to fix (e.g. a typo, a missing import), fix it and re-run. If the idea itself is fundamentally broken, just skip it, log "crash" as the status in the tsv, and move on.
+## Constraints
 
-**NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
+- **Do not modify `run.sh`** on the cluster. It controls job resources and env.
+- **Do not modify `prepare.py`** locally (evaluation harness — fixed).
+- **Do not install new packages**. Use only what is already in `.venv`.
+- `train_gpt.py` must stay under **1500 lines**.
+- VRAM must not blow up dramatically (16 GB limit per the SLURM script).
 
-As an example use case, a user might leave you running while they sleep. If each experiment takes you ~5 minutes then you can run approx 12/hour, for a total of about 100 over the duration of the average human sleep. The user then wakes up to experimental results, all completed by you while they slept!
+---
+
+## Timeout policy
+
+Each job should finish in ~11 minutes. If the SSH poll has been running for
+**15 minutes** with no completion, kill the SSH session, cancel the job:
+```bash
+ssh hpc "scancel $JOB_ID"
+```
+Then treat it as a crash, reset, and move on.
