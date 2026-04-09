@@ -14,7 +14,7 @@ interrupted.
 | SSH alias        | `hpc` (already configured in `~/.ssh/config`)  |
 | Remote work dir  | `~/parameter-golf`                            |
 | Remote log dir   | `~/parameter-golf/logs`                       |
-| SLURM script     | `~/parameter-golf/run.sh`                     |
+| SLURM script     | `~/parameter-golf/hpc_script.sh`              |
 | Local train file | `./train_gpt.py`                              |
 
 ---
@@ -26,7 +26,7 @@ you are working with:
 
 - `train_gpt.py` — **the only file you edit**. Model architecture, optimizer,
   hyperparameters, training loop.
-- The SLURM script on the cluster at `~/parameter-golf/run.sh` — read-only,
+- The SLURM script on the cluster at `~/parameter-golf/hpc_script.sh` — read-only,
   do not modify. Controls job resources, environment, and how `train_gpt.py`
   is invoked.
 
@@ -89,14 +89,14 @@ rsync -az train_gpt.py hpc:~/parameter-golf/train_gpt.py
 ### Step 4 — Submit the SLURM job
 
 ```bash
-JOB_ID=$(ssh hpc "cd ~/parameter-golf && sbatch run.sh" | awk '{print $NF}')
+JOB_ID=$(ssh hpc "cd ~/parameter-golf && sbatch hpc_script.sh" | awk '{print $NF}')
 echo "Submitted job $JOB_ID"
 ```
 
 ### Step 5 — Poll for completion
 
 Run the polling helper **on the cluster** via SSH. The `-tt` flag keeps the
-SSH connection alive for the duration of the wait. Allow up to 15 minutes;
+SSH connection alive for the duration of the wait. Allow up to 40 minutes;
 kill and treat as failure if it exceeds that.
 
 ```bash
@@ -183,7 +183,7 @@ d4e5f6g	0.000000	0.0	crash	doubled model_dim OOM
 ### Step 10 — Loop back to Step 1
 
 **Never stop.** Do not ask the human whether to continue. Do not pause between
-experiments. If you run out of obvious ideas, try:
+experiments. Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working indefinitely until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.If you run out of obvious ideas, try:
 - Revisiting near-misses from `results.tsv` and tuning them further
 - More aggressive hyperparameter changes
 - Architectural changes (skip connections, normalization placement, MLP ratio)
@@ -215,8 +215,8 @@ All else being equal, simpler is better. A 0.001 val_bpb improvement that adds
 
 ## Timeout policy
 
-Each job should finish in ~11 minutes. If the SSH poll has been running for
-**15 minutes** with no completion, kill the SSH session, cancel the job:
+Each job could finish between 15 to 40 minutes. If the SSH poll has been running for
+**45 minutes** with no completion, kill the SSH session, cancel the job:
 ```bash
 ssh hpc "scancel $JOB_ID"
 ```
