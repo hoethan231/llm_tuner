@@ -11,79 +11,11 @@ interrupted.
 
 | Field            | Value                                         |
 |------------------|-----------------------------------------------|
-| SSH host         | `MY_ID@coe0hpc2.sjsu.edu`                     |
+| SSH alias        | `hpc` (already configured in `~/.ssh/config`)  |
 | Remote work dir  | `~/parameter-golf`                            |
 | Remote log dir   | `~/parameter-golf/logs`                       |
 | SLURM script     | `~/parameter-golf/run.sh`                     |
 | Local train file | `./train_gpt.py`                              |
-| SSH alias        | Configure `hpc` in `~/.ssh/config` (see Setup)|
-
----
-
-## One-time setup (do this before the first run)
-
-### 1. SSH config — passwordless access is mandatory
-
-Add to `~/.ssh/config`:
-
-```
-Host hpc
-  HostName coe0hpc2.sjsu.edu
-  User MY_ID
-  IdentityFile ~/.ssh/hpc_key
-  ServerAliveInterval 60
-  ServerAliveCountMax 10
-```
-
-Generate and install the key if not already done:
-```bash
-ssh-keygen -t ed25519 -f ~/.ssh/hpc_key -N ""
-ssh-copy-id -i ~/.ssh/hpc_key.pub MY_ID@coe0hpc2.sjsu.edu
-```
-
-Verify it works with no password prompt:
-```bash
-ssh hpc "echo ok"
-```
-
-### 2. Create the polling helper on the cluster
-
-```bash
-ssh hpc "cat > ~/parameter-golf/poll_job.sh" << 'EOF'
-#!/bin/bash
-# Usage: bash poll_job.sh <job_id> [interval_seconds]
-# Exits 0 when the job is no longer in the queue.
-JOB_ID=$1
-INTERVAL=${2:-30}
-while squeue -j "$JOB_ID" -h 2>/dev/null | grep -q "$JOB_ID"; do
-    sleep "$INTERVAL"
-done
-EOF
-ssh hpc "chmod +x ~/parameter-golf/poll_job.sh"
-```
-
-### 3. Verify the remote directory structure
-
-```bash
-ssh hpc "ls ~/parameter-golf/"
-# Should show: run.sh, train_gpt.py, data/, logs/, poll_job.sh, .venv/
-```
-
-### 4. Set up the local git repo
-
-```bash
-git init          # if not already a repo
-git add train_gpt.py
-git commit -m "baseline: initial train_gpt.py"
-```
-
-### 5. Create results.tsv
-
-```bash
-printf 'commit\tval_bpb\tmemory_gb\tstatus\tdescription\n' > results.tsv
-```
-
-`results.tsv` is intentionally untracked by git. Never commit it.
 
 ---
 
@@ -256,6 +188,10 @@ experiments. If you run out of obvious ideas, try:
 - More aggressive hyperparameter changes
 - Architectural changes (skip connections, normalization placement, MLP ratio)
 - Optimizer tuning (learning rates, Muon momentum, warmdown schedule)
+
+The idea is that you are a completely autonomous researcher trying things out. If they work, keep. If they don't, discard. And you're advancing the branch so that you can iterate. If you feel like you're getting stuck in some way, you can rewind but you should probably do this very very sparingly (if ever).
+
+As an example use case, a user might leave you running while they sleep. If each experiment takes you ~10 minutes then you can run approx 6/hour, for a total of about 60 over the duration of the average human sleep. The user then wakes up to experimental results, all completed by you while they slept!
 
 ---
 
