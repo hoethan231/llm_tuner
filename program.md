@@ -218,8 +218,8 @@ All else being equal, simpler is better. A 0.001 val_bpb improvement that adds
 
 ## Timeout policy
 
-Each job could finish between 15 to 40 minutes. If the SSH poll has been running for
-**45 minutes** with no completion, kill the SSH session, cancel the job:
+Each job could finish between 15 to 60 minutes. If the SSH poll has been running for
+**90 minutes** with no completion, kill the SSH session, cancel the job:
 ```bash
 ssh hpc "scancel $JOB_ID"
 ```
